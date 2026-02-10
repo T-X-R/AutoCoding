@@ -1,7 +1,5 @@
 """
 Write File Tool - 向 Sandbox 写入文件内容
-
-这是一个可被 LangChain Agent 调用的工具。
 """
 
 
@@ -19,7 +17,7 @@ async def write_file_to_sandbox_core(
     create_dirs: bool = True,
 ) -> str:
     """
-    核心文件写入函数（可直接调用）
+    核心文件写入函数
     
     Args:
         sandbox_id: Sandbox ID
@@ -68,8 +66,6 @@ async def write_file_to_sandbox(
 ) -> str:
     """
     向 Sandbox 写入文件内容
-    
-    使用说明：
     - 用于创建新文件或覆盖现有文件
     - 自动创建必要的目录结构
     - 适合写入代码文件、配置文件等文本内容

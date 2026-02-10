@@ -1,8 +1,5 @@
 """
 Run Command Tool - 在 Sandbox 中执行命令
-
-这是一个可被 LangChain Agent 调用的工具。
-用于运行 linter、测试、import smoke 等命令。
 """
 
 from langchain_core.tools import tool
@@ -21,7 +18,7 @@ async def run_command_in_sandbox_core(
     
     Args:
         sandbox_id: Sandbox ID
-        command: 要执行的命令（可以在命令中使用任意所需命令，如 cd 切换目录、ruff 检查代码等）
+        command: 要执行的命令
         timeout: 超时时间（秒），默认 30 秒
     
     Returns:
@@ -72,7 +69,7 @@ async def run_command_in_sandbox(
     
     Args:
         sandbox_id: Sandbox ID
-        command: 要执行的命令（可以在命令中使用任意所需命令，如 cd 切换目录、ruff 检查代码等）
+        command: 要执行的命令
         timeout: 超时时间（秒），默认 30 秒
     
     Returns:

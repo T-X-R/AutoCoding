@@ -9,6 +9,7 @@ Code Agent Node - 统一的代码生成与修复节点
 """
 
 from typing import Any, Literal, Optional
+import difflib
 from langchain.agents import create_agent
 from langchain_core.callbacks.manager import adispatch_custom_event
 from langgraph.types import Command
@@ -22,7 +23,7 @@ from app.llms.llm_factory import get_llm_model
 from app.sandbox.git_service import GitService
 from app.sandbox.manager import get_sandbox_manager
 from app.tools.registry import get_tools_for_agent
-from app.schemas.agent_outputs import CodeAgentOutput
+from app.schemas.agent_outputs import CodeAgentOutput, CodePatchInput, PatchArtifact
 
 
 class CodeAgentNode:
@@ -134,9 +135,9 @@ class CodeAgentNode:
             
             # 执行代码生成
             logger.info(f"开始执行 CodeAgent 任务: {task_description}")
-            result = await self._generate_code(state, current_task)
+            code_output = await self._generate_code(state, current_task)
             
-            if not result or not result.patches:
+            if not code_output or not code_output.patches:
                 error_msg = "CodeAgent 未生成有效的补丁"
                 logger.error(error_msg)
                 runtime = state.get("runtime", {})
@@ -153,10 +154,15 @@ class CodeAgentNode:
                 })
                 return Command(update=update_dict, goto=NodeName.SANDBOX_TEARDOWN.value)
             
-            # 应用补丁到 sandbox
+            # 生成 unified diffs（将 CodePatchInput 转换为 PatchArtifact）
             sandbox = state.get("sandbox", {})
             sandbox_id = sandbox.get("sandbox_id")
             repo_path = sandbox.get("repo_path", ".")
+            
+            patch_artifacts = await self._generate_unified_diffs(
+                code_output.patches,
+                sandbox_id
+            )
             
             if not sandbox_id:
                 error_msg = "缺少 sandbox_id，无法应用补丁"
@@ -179,7 +185,7 @@ class CodeAgentNode:
             sandbox_manager = get_sandbox_manager()
             git_service = GitService(sandbox_manager, sandbox_id)
             
-            for patch in result.patches:
+            for patch in patch_artifacts:
                 try:
                     logger.info(f"正在应用补丁 {patch.id} 到 sandbox {sandbox_id}")
                     await git_service.apply_patch(
@@ -211,14 +217,14 @@ class CodeAgentNode:
             existing_patches = patching.get("patches", [])
             
             # 添加新生成的补丁（结构化）
-            for patch in result.patches:
+            for patch in patch_artifacts:
                 existing_patches.append(patch.model_dump())
             
             runtime = state.get("runtime", {})
             task_results = planning.get("task_results", {})
             task_results[active_task_id] = {
-                "patches": [p.model_dump() for p in result.patches],
-                "reasoning": result.reasoning,
+                "patches": [p.model_dump() for p in patch_artifacts],
+                "reasoning": code_output.reasoning,
             }
             
             update_dict.update({
@@ -240,7 +246,7 @@ class CodeAgentNode:
                 },
             })
             
-            logger.info(f"CodeAgent 完成: {result.patches[0].summary if result.patches else '无补丁'}")
+            logger.info(f"CodeAgent 完成: {patch_artifacts[0].summary if patch_artifacts else '无补丁'}")
             
             # 发送完成事件
             await adispatch_custom_event(
@@ -251,7 +257,7 @@ class CodeAgentNode:
                     "think_chain_item": {
                         "type": NodeName.CODE_AGENT.value,
                         "title": "代码生成",
-                        "desc": result.patches[0].summary if result.patches else "无补丁",
+                        "desc": patch_artifacts[0].summary if patch_artifacts else "无补丁",
                         "urls": [],
                     },
                 },
@@ -286,11 +292,11 @@ class CodeAgentNode:
         task: dict,
     ) -> Optional[CodeAgentOutput]:
         """
-        生成代码（调用 LLM Agent）
+        生成代码
         
         Args:
             state: 当前工作流状态
-            task: 当前任务（from execution_plan）
+            task: 当前任务
         
         Returns:
             CodeAgentOutput 或 None
@@ -347,12 +353,133 @@ class CodeAgentNode:
             return None
         
         logger.info(
-            f"[CodeAgent] 生成补丁完成, "
+            f"[CodeAgent] 生成代码完成, "
             f"补丁数: {len(output.patches)}, "
             f"推理: {output.reasoning}"
         )
         
         return output
+    
+    async def _generate_unified_diffs(
+        self,
+        code_patches: list[CodePatchInput],
+        sandbox_id: str,
+    ) -> list[PatchArtifact]:
+        """
+        为 CodePatchInput 列表生成 unified diff，转换为 PatchArtifact
+        
+        Args:
+            code_patches: CodePatchInput 列表（模型生成的代码）
+            sandbox_id: Sandbox ID
+        
+        Returns:
+            PatchArtifact 列表（包含 unified_diff）
+        """
+        from app.sandbox.manager import get_sandbox_manager
+        from app.sandbox.file_service import FileService
+        
+        sandbox_manager = get_sandbox_manager()
+        file_service = FileService(sandbox_manager, sandbox_id)
+        
+        patch_artifacts = []
+        
+        for patch in code_patches:
+            # 只处理有 new_content 的 patch
+            if not patch.new_content:
+                logger.warning(f"Patch {patch.id} 没有 new_content，跳过生成 unified diff")
+                continue
+            
+            # 对于每个文件路径，生成 unified diff
+            if len(patch.file_paths) != 1:
+                logger.warning(
+                    f"Patch {patch.id} 有 {len(patch.file_paths)} 个文件，"
+                    f"当前只支持单文件 patch"
+                )
+                # 只处理第一个文件
+                if not patch.file_paths:
+                    continue
+            
+            file_path = patch.file_paths[0]
+            
+            try:
+                # 尝试读取原始文件内容
+                from app.sandbox.exceptions import FileNotFoundInSandboxError
+                
+                try:
+                    original_content = await file_service.read_file(file_path)
+                    is_new_file = False
+                except FileNotFoundInSandboxError:
+                    # 文件不存在，这是一个新建文件
+                    logger.info(f"Patch {patch.id} ({file_path}): 检测到新建文件")
+                    original_content = ""
+                    is_new_file = True
+                
+                # 将内容按行分割
+                original_lines = original_content.splitlines() if original_content else []
+                new_lines = patch.new_content.splitlines()
+                
+                # 检查内容是否相同（仅对已存在的文件）
+                if not is_new_file and original_content == patch.new_content:
+                    logger.warning(
+                        f"Patch {patch.id} ({file_path}): "
+                        f"新内容与原始内容完全相同，跳过生成 diff"
+                    )
+                    continue
+                
+                # 使用 difflib.unified_diff 生成 unified diff
+                if is_new_file:
+                    # 新建文件：生成特殊的 new file diff
+                    diff_lines = [
+                        f"--- /dev/null",
+                        f"+++ b/{file_path}",
+                        "@@ -0,0 +1,{} @@".format(len(new_lines)),
+                    ]
+                    diff_lines.extend([f"+{line}" for line in new_lines])
+                else:
+                    # 修改文件：使用标准 unified diff
+                    diff_lines = list(difflib.unified_diff(
+                        original_lines,
+                        new_lines,
+                        fromfile=f"a/{file_path}",
+                        tofile=f"b/{file_path}",
+                        lineterm=""
+                    ))
+                
+                if not diff_lines:
+                    logger.warning(
+                        f"Patch {patch.id} ({file_path}): "
+                        f"difflib.unified_diff 返回空列表"
+                    )
+                    continue
+                
+                # 拼接成字符串
+                unified_diff = "\n".join(diff_lines)
+                
+                # 创建 PatchArtifact
+                patch_artifact = PatchArtifact(
+                    id=patch.id,
+                    file_paths=patch.file_paths,
+                    unified_diff=unified_diff,
+                    summary=patch.summary
+                )
+                
+                patch_artifacts.append(patch_artifact)
+                
+                logger.info(
+                    f"为 Patch {patch.id} ({file_path}) 生成 unified diff 成功 "
+                    f"({'新建文件' if is_new_file else '修改文件'})"
+                )
+                
+            except Exception as e:
+                logger.error(
+                    f"为 Patch {patch.id} ({file_path}) 生成 unified diff 失败: {e}",
+                    exc_info=True
+                )
+                # 如果生成失败，跳过该补丁（不添加空 diff）
+                logger.warning(f"跳过失败的补丁 {patch.id}")
+                continue
+        
+        return patch_artifacts
 
 
 # 独立的执行函数（供 run_agent 工具调用）
@@ -382,9 +509,9 @@ async def execute_code_agent(
     }
     
     # 执行代码生成
-    result = await node._generate_code(state, temp_task)
+    code_output = await node._generate_code(state, temp_task)
     
-    if not result or not result.patches:
+    if not code_output or not code_output.patches:
         return {
             "__execution__": {
                 "reasoning": "代码生成未返回有效补丁",
@@ -395,19 +522,27 @@ async def execute_code_agent(
             },
         }
     
-    # 应用补丁到 sandbox（如果有）
+    # 生成 unified diff 并应用补丁到 sandbox（如果有）
     sandbox = state.get("sandbox", {})
     sandbox_id = sandbox.get("sandbox_id")
     repo_path = sandbox.get("repo_path", ".")
     
+    patch_artifacts = []
+    
     if sandbox_id:
+        # 生成 unified diffs
+        patch_artifacts = await node._generate_unified_diffs(
+            code_output.patches,
+            sandbox_id
+        )
+        # 应用补丁
         from app.sandbox.git_service import GitService
         from app.sandbox.manager import get_sandbox_manager
         
         sandbox_manager = get_sandbox_manager()
         git_service = GitService(sandbox_manager, sandbox_id)
         
-        for patch in result.patches:
+        for patch in patch_artifacts:
             try:
                 await git_service.apply_patch(
                     patch_content=patch.unified_diff,
@@ -418,24 +553,24 @@ async def execute_code_agent(
     
     # 统计修改的文件
     all_files = set()
-    for patch in result.patches:
+    for patch in code_output.patches:
         all_files.update(patch.file_paths)
     
     # 返回 state 更新
     return {
         "patching": {
-            "patches": [p.model_dump() for p in result.patches],
+            "patches": [p.model_dump() for p in patch_artifacts] if patch_artifacts else [],
         },
         "__execution__": {
-            "reasoning": result.reasoning,
+            "reasoning": code_output.reasoning,
             "result_hint": {
-                "patches_count": len(result.patches),
+                "patches_count": len(code_output.patches),
                 "modified_files_count": len(all_files),
-                "patch_summary": result.patches[0].summary if result.patches else "",  # 不截断
+                "patch_summary": code_output.patches[0].summary if code_output.patches else "",
             },
         },
     }
 
 
 # 导出
-__all__ = ["CodeAgentNode", "CodeAgentOutput", "execute_code_agent"]
+__all__ = ["CodeAgentNode", "execute_code_agent"]

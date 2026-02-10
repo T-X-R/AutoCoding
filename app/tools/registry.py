@@ -64,10 +64,11 @@ class ToolRegistry:
             
             # CodeAgent: 生成代码能力（读+写）
             "code_agent": [
-                # "read_file",
-                # "parse_ast",
-                # "check_syntax",
-                "run_command",
+                "read_file",  # 读取文件内容
+                "write_file",  # 写入文件（
+                "run_command",  # 执行命令（仅用于读代码：ls/cat/grep等）
+                "parse_ast",  # AST 解析
+                "check_syntax",  # 语法检查
             ],
             
             # Verification: 全量验证

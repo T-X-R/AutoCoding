@@ -253,8 +253,7 @@ class PlannerAgentNode:
             
             logger.info(
                 f"[Planner] 全局计划已更新: {len(decision.phases)} 个阶段, "
-                f"共 {total_tasks} 个任务 (Phase 1: {len(decision.phases[0]) if decision.phases else 0} 个任务), "
-                f"推理: {decision.reason}"
+                f"共 {total_tasks} 个任务 (Phase 1: {len(decision.phases[0]) if decision.phases else 0} 个任务)"
             )
             
             return Command(update=update_dict, goto=NodeName.TASK_RUNNER.value)
@@ -352,9 +351,6 @@ class PlannerAgentNode:
     def _build_execution_history_text(self, state: IssueProcessState) -> str:
         """
         构建执行轨迹文本（注入到 prompt）
-        
-        从 state.execution_history 中抽取最近 3 轮（按 Round 分组）
-        
         Returns:
             执行轨迹文本
         """
@@ -376,9 +372,8 @@ class PlannerAgentNode:
                 except (IndexError, ValueError):
                     continue
         
-        # 取最近 3 轮
-        sorted_rounds = sorted(rounds_dict.keys(), reverse=True)[:3]
-        sorted_rounds = sorted(sorted_rounds)  # 按时间顺序输出
+        # 取所有轮次（按时间顺序）
+        sorted_rounds = sorted(rounds_dict.keys())
         
         lines = []
         for round_no in sorted_rounds:
@@ -497,13 +492,8 @@ class PlannerAgentNode:
         
         decision: PlannerDecision = result["structured_response"]
         
-        # 计算总任务数
-        total_tasks = sum(len(phase) for phase in decision.phases)
-        
         logger.info(
-            f"[Planner] 决策完成: terminate={decision.terminate}, "
-            f"phases={len(decision.phases)}, total_tasks={total_tasks}, "
-            f"reason={decision.reason}"
+            f"[Planner] 决策完成, terminate: {decision.terminate}, reason: {decision.reason}"
         )
         
         return decision

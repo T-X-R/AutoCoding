@@ -8,9 +8,36 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 
+__all__ = [
+    "CodePatchInput",
+    "PatchArtifact",
+    "ReviewRisk",
+    "ReviewChecklist",
+    "ReviewArtifact",
+    "CodeAgentOutput",
+]
+
+
 # ============================================================================
 # Patch Artifact（补丁产物）
 # ============================================================================
+
+class CodePatchInput(BaseModel):
+    """
+    代码生成的输入结构
+    """
+    
+    id: str = Field(description="补丁唯一标识符")
+    file_paths: list[str] = Field(
+        description="本补丁涉及的文件路径列表"
+    )
+    new_content: str = Field(
+        description="修改后的完整代码文本内容"
+    )
+    summary: str = Field(
+        description="变更摘要：简明扼要描述做了什么修改以及为什么"
+    )
+
 
 class PatchArtifact(BaseModel):
     """
@@ -19,15 +46,15 @@ class PatchArtifact(BaseModel):
     用于统一 CodeAgent → Verification → Review → MRSubmit 的数据口径
     """
     
-    id: str = Field(description="补丁唯一标识符（例如：task_id 或 uuid）")
+    id: str = Field(description="补丁唯一标识符")
     file_paths: list[str] = Field(
-        description="本补丁涉及的文件路径列表（支持单文件或多文件）"
+        description="本补丁涉及的文件路径列表"
     )
     unified_diff: str = Field(
-        description="unified diff 格式的补丁内容（可被 git apply 应用）"
+        description="unified diff 格式的补丁内容"
     )
     summary: str = Field(
-        description="变更摘要：简明扼要描述做了什么修改以及为什么（1-3段落）"
+        description="变更摘要：简明扼要描述做了什么修改以及为什么"
     )
 
 
@@ -95,13 +122,11 @@ class ReviewArtifact(BaseModel):
 
 class CodeAgentOutput(BaseModel):
     """
-    CodeAgent 的结构化输出格式（升级版）
-    
-    直接产出 PatchArtifact，避免后续节点猜测解析
+    CodeAgent 的结构化输出格式
     """
     
-    patches: list[PatchArtifact] = Field(
-        description="生成的补丁列表（通常只有一个，但支持多文件协同修改）"
+    patches: list[CodePatchInput] = Field(
+        description="生成的代码补丁列表"
     )
     reasoning: str = Field(
         description="代码生成推理：为什么这样修改，考虑了哪些因素"

@@ -98,6 +98,31 @@ class GitService:
         sandbox = await self._manager.get_sandbox(self._sandbox_id)
         return sandbox.repo_working_dir or repo_path
 
+    def _normalize_patch_content(self, patch_content: str) -> str:
+        """
+        规范化 patch 内容，修复常见的序列化包装问题。
+        """
+        normalized = patch_content.strip()
+        if normalized.startswith("b'") and normalized.endswith("'"):
+            normalized = normalized[2:-1]
+        elif normalized.startswith('b"') and normalized.endswith('"'):
+            normalized = normalized[2:-1]
+        elif (normalized.startswith("'") and normalized.endswith("'")) or (
+            normalized.startswith('"') and normalized.endswith('"')
+        ):
+            normalized = normalized[1:-1]
+
+        if "\\n" in normalized and "\n" not in normalized:
+            try:
+                normalized = normalized.encode("utf-8").decode("unicode_escape")
+            except UnicodeDecodeError:
+                normalized = normalized.replace("\\n", "\n")
+
+        if not normalized.endswith("\n"):
+            normalized += "\n"
+
+        return normalized
+
     def _prepare_clone_url(
         self,
         repo_url: str,
@@ -816,29 +841,21 @@ class GitService:
             GitError: 补丁应用失败
         """
         if not patch_content or not patch_content.strip():
+            logger.error(
+                f"补丁内容为空或只包含空白字符。"
+                f"长度: {len(patch_content) if patch_content else 0}, "
+                f"内容: {repr(patch_content[:100]) if patch_content else 'None'}"
+            )
             raise GitError(
-                "补丁内容为空",
+                f"补丁内容为空（可能是因为新旧文件内容完全相同，或 diff 生成失败）",
                 self._sandbox_id,
                 "apply_patch",
             )
         
-        # # 基本清理：换行符标准化、移除 BOM、移除代码围栏
-        # patch_content = patch_content.replace("\r\n", "\n").replace("\r", "\n")
-        # if patch_content.startswith("\ufeff"):
-        #     patch_content = patch_content.lstrip("\ufeff")
-        
-        # # 移除 Markdown 代码围栏（如果有）
-        # lines = patch_content.split("\n")
-        # cleaned_lines = [line for line in lines if not line.strip().startswith("```")]
-        # patch_content = "\n".join(cleaned_lines)
-        
-        # # 确保以换行符结尾
-        # if not patch_content.endswith("\n"):
-        #     patch_content += "\n"
-        
+        patch_content = self._normalize_patch_content(patch_content)
+
         logger.info(
-            f"沙箱 {self._sandbox_id}: 开始应用补丁 "
-            f"(size={len(patch_content)} bytes, lines={patch_content.count(chr(10))})"
+            f"沙箱 {self._sandbox_id}: 开始应用补丁, lines={patch_content.count(chr(10))}"
         )
 
         from app.sandbox.file_service import FileService
@@ -849,7 +866,26 @@ class GitService:
             await file_service.write_file(patch_file, patch_content, create_dirs=False)
             target_dir = await self._get_target_dir(repo_path)
             
-            apply_cmd = f"git -C {target_dir} apply --whitespace=fix --unidiff-zero --verbose {patch_file}"
+            # 检查是否有新建文件，如果有则预先创建父目录
+            if "+++ b/" in patch_content and "--- /dev/null" in patch_content:
+                # 解析出新建的文件路径
+                import re
+                import os
+                new_file_pattern = r'--- /dev/null\n\+\+\+ b/(.+)'
+                new_files = re.findall(new_file_pattern, patch_content)
+                
+                for new_file_path in new_files:
+                    # 创建父目录
+                    parent_dir = os.path.dirname(new_file_path)
+                    if parent_dir:
+                        mkdir_cmd = f"mkdir -p {target_dir}/{parent_dir}"
+                        await self._execute(mkdir_cmd, timeout=10, check=False)
+                        logger.info(
+                            f"沙箱 {self._sandbox_id}: 为新文件 {new_file_path} "
+                            f"创建父目录 {parent_dir}"
+                        )
+            
+            apply_cmd = f"git -C {target_dir} apply {patch_file}"
             result = await self._execute(apply_cmd, timeout=60, check=False)
             
             if not result.success:

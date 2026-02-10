@@ -23,7 +23,7 @@ async def read_file_from_sandbox_core(
     
     Args:
         sandbox_id: Sandbox ID
-        file_path: 文件相对路径，例如 "src/main.py"
+        file_path: 文件相对路径
         start_line: 读取起始行号（可选）
         end_line: 读取结束行号（包含该行，可选）
     
@@ -91,15 +91,9 @@ async def read_file_from_sandbox(
     """
     从 Sandbox 读取文件内容
     
-    使用建议：
-    - 对于小文件（< 300 行），直接读取完整文件（不指定 start_line 和 end_line）
-    - 对于大文件（≥ 300 行），可以分段读取以节省 token，每次读取不超过 100 行
-    - 避免重复读取：如果已读取完整文件，不要再分段读取同一文件
-    - 如果文件不存在，工具会返回提示消息，你可以决定是否使用 write_file 创建
-    
     Args:
         sandbox_id: Sandbox ID
-        file_path: 文件相对路径，例如 "src/main.py"
+        file_path: 文件相对路径
         start_line: 读取起始行号（可选，不指定则从第1行开始）
         end_line: 读取结束行号（包含该行，可选，不指定则读到文件末尾）
     
