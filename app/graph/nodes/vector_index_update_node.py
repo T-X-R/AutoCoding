@@ -305,7 +305,7 @@ class VectorIndexUpdateNode:
             project_name: 项目名称
         """
         logger.info(f"删除向量库记录: {file_path}")
-        deleted_count = milvus_service.delete_by_file_path(file_path, project_name)
+        deleted_count = await milvus_service.delete_by_file_path(file_path, project_name)
         logger.info(f"删除了 {deleted_count} 条记录: {file_path}")
 
     async def _handle_added_or_modified_file(

@@ -6,8 +6,10 @@
 
 import asyncio
 import argparse
+import subprocess
 import sys
 from pathlib import Path
+from datetime import datetime
 
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent
@@ -16,6 +18,31 @@ sys.path.insert(0, str(project_root))
 from app.rag.indexer import code_indexer
 from app.core.logger_config import logger
 from app.core.milvus import milvus_service
+
+
+def get_git_commit_hash(repo_path: str) -> str | None:
+    """
+    获取 Git 仓库的当前 commit hash
+    
+    Args:
+        repo_path: 仓库路径
+    
+    Returns:
+        commit hash，失败则返回 None
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+    except subprocess.CalledProcessError:
+        return None
+    except FileNotFoundError:
+        return None
 
 
 async def init_database(drop_existing: bool = False):
@@ -52,6 +79,14 @@ async def index_project(
     logger.info("=" * 60)
 
     try:
+        # 获取 commit hash
+        commit_hash = get_git_commit_hash(project_path)
+        if commit_hash:
+            logger.info(f"当前 commit: {commit_hash[:8]}...")
+        else:
+            logger.warning("无法获取 commit hash（可能不是 Git 仓库）")
+        
+        # 执行索引
         count = await code_indexer.index_directory(
             directory=project_path,
             project_name=project_name,
@@ -59,6 +94,16 @@ async def index_project(
             exclude_dirs=exclude_dirs,
             use_gitignore=use_gitignore,
         )
+        
+        # 更新项目状态
+        if commit_hash:
+            await code_indexer.update_project_status(
+                project_name=project_name,
+                commit_hash=commit_hash,
+                total_snippets=count,
+            )
+            logger.info(f"✅ 项目状态已更新: commit={commit_hash[:8]}...")
+        
         logger.info(f"✅ 索引完成，共插入 {count} 条代码片段")
     except Exception as e:
         logger.error(f"❌ 索引项目失败: {e}")
@@ -68,21 +113,36 @@ async def index_project(
         milvus_service.close()
 
 
-async def check_project(project_name: str):
-    """检查项目是否已在向量库中"""
+async def check_project(project_name: str, project_path: str | None = None):
+    """检查项目索引状态"""
     logger.info("=" * 60)
     logger.info(f"检查项目: {project_name}")
     logger.info("=" * 60)
 
     try:
-        exists = await code_indexer.check_project_exists(project_name)
+        status = await code_indexer.get_project_status(project_name)
         
-        if exists:
-            print(f"✅ 项目 '{project_name}' 已存在于向量库中")
+        if status:
+            print(f"\n✅ 项目 '{project_name}' 已存在于向量库中")
+            print(f"   - 上次索引 commit: {status.last_indexed_commit[:8]}...")
+            print(f"   - 上次索引时间: {datetime.fromtimestamp(status.last_indexed_at).strftime('%Y-%m-%d %H:%M:%S')}")
+            print(f"   - 代码片段数量: {status.total_snippets}")
+            print(f"   - 索引版本: {status.index_version}")
+            
+            # 如果提供了项目路径，对比当前 commit
+            if project_path:
+                current_commit = get_git_commit_hash(project_path)
+                if current_commit:
+                    print(f"\n   当前仓库 commit: {current_commit[:8]}...")
+                    if current_commit == status.last_indexed_commit:
+                        print(f"   ✅ 索引已是最新，无需更新")
+                    else:
+                        print(f"   ⚠️  索引已过时，建议重新索引")
+            
+            return True
         else:
-            print(f"❌ 项目 '{project_name}' 不存在于向量库中")
-        
-        return exists
+            print(f"\n❌ 项目 '{project_name}' 不存在于向量库中")
+            return False
 
     except Exception as e:
         logger.error(f"❌ 检查项目失败: {e}")
@@ -103,6 +163,11 @@ async def reindex_project(
     logger.info("=" * 60)
 
     try:
+        # 获取 commit hash
+        commit_hash = get_git_commit_hash(project_path)
+        if commit_hash:
+            logger.info(f"当前 commit: {commit_hash[:8]}...")
+        
         # 删除项目的旧数据
         logger.info(f"正在删除项目 {project_name} 的旧数据...")
         # 注意：这里需要 milvus_service 支持按项目删除，暂时通过重新索引来覆盖
@@ -113,6 +178,15 @@ async def reindex_project(
             project_name=project_name,
             use_gitignore=True,
         )
+        
+        # 更新项目状态
+        if commit_hash:
+            await code_indexer.update_project_status(
+                project_name=project_name,
+                commit_hash=commit_hash,
+                total_snippets=count,
+            )
+            logger.info(f"✅ 项目状态已更新: commit={commit_hash[:8]}...")
         
         logger.info(f"✅ 重新索引完成，共插入 {count} 条代码片段")
 
@@ -212,8 +286,12 @@ async def main():
     )
 
     # 检查项目命令
-    check_parser = subparsers.add_parser("check", help="检查项目是否已在向量库中")
+    check_parser = subparsers.add_parser("check", help="检查项目索引状态")
     check_parser.add_argument("name", help="项目名称")
+    check_parser.add_argument(
+        "--path",
+        help="项目路径（可选，用于对比当前 commit）",
+    )
 
     # 重新索引命令
     reindex_parser = subparsers.add_parser("reindex", help="重新索引项目（删除旧数据，使用 LLM 生成摘要）")
@@ -250,7 +328,7 @@ async def main():
             use_gitignore=not args.no_gitignore,
         )
     elif args.command == "check":
-        await check_project(project_name=args.name)
+        await check_project(project_name=args.name, project_path=args.path)
     elif args.command == "reindex":
         await reindex_project(
             project_path=args.path,

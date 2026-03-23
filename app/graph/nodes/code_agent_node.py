@@ -556,10 +556,14 @@ async def execute_code_agent(
     for patch in code_output.patches:
         all_files.update(patch.file_paths)
     
+    # 累积现有补丁（避免覆盖之前的补丁）
+    existing_patches = state.get("patching", {}).get("patches", [])
+    new_patches = [p.model_dump() for p in patch_artifacts] if patch_artifacts else []
+    
     # 返回 state 更新
     return {
         "patching": {
-            "patches": [p.model_dump() for p in patch_artifacts] if patch_artifacts else [],
+            "patches": existing_patches + new_patches,
         },
         "__execution__": {
             "reasoning": code_output.reasoning,

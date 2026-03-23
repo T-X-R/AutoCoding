@@ -266,7 +266,7 @@ class SandboxBootstrapNode:
         sandbox_id: str,
     ) -> None:
         """
-        检查项目是否已在向量库中，如果不存在则进行首次完整索引
+        检查项目索引状态，根据 commit hash 判断是否需要索引
         
         Args:
             project_info: 项目信息
@@ -285,61 +285,101 @@ class SandboxBootstrapNode:
                 logger.warning("无法获取项目名称，跳过向量化检查")
                 return
             
-            # 检查项目是否已在向量库中
-            project_exists = await code_indexer.check_project_exists(project_name)
+            # 获取当前仓库的 commit hash
+            git_service = GitService(self.sandbox_manager, sandbox_id)
+            current_commit = await self._get_current_commit(git_service, repo_path)
             
-            if not project_exists:
-                logger.info(f"项目 {project_name} 首次索引, 开始完整向量化")
-                
-                # 获取 sandbox 实例并转换路径：容器内路径 -> 宿主机路径
-                sandbox = await self.sandbox_manager.get_sandbox(sandbox_id)
-                container_workspace = sandbox.config.workspace_path
-                host_workspace = sandbox.workspace_path
-                
-                # 将容器内的 repo_path 转换为宿主机路径
-                if repo_path.startswith(container_workspace):
-                    relative_path = repo_path[len(container_workspace):].lstrip("/")
-                    host_repo_path = os.path.join(host_workspace, relative_path)
-                else:
-                    host_repo_path = repo_path
-                
-                try:
-                    await adispatch_custom_event(
-                        ProcessStage.SANDBOX_BOOTSTRAP.value,
-                        {
-                            "status": NodeName.SANDBOX_BOOTSTRAP.value,
-                            "progress": f"正在对项目 {project_name} 进行首次向量化索引...",
-                        },
-                    )
-                    
-                    # 索引目录（包含 .gitignore 规则）
-                    snippet_count = await code_indexer.index_directory(
-                        directory=host_repo_path,
-                        project_name=project_name,
-                        file_extensions=None,  # 使用默认支持的所有类型
-                        exclude_dirs=None,
-                        use_gitignore=True,
-                    )
-                    
-                    # 发送索引完成事件
-                    await adispatch_custom_event(
-                        ProcessStage.THINK_CHAIN.value,
-                        {
-                            "status": NodeName.SANDBOX_BOOTSTRAP.value,
-                            "progress": f"项目索引完成，共 {snippet_count} 个片段",
-                        },
-                    )
-                
-                except Exception as e:
-                    logger.error(f"项目 {project_name} 索引失败: {e}", exc_info=True)
-                    # 索引失败不应阻断主流程，记录错误后继续
-                    # 后续 RAG 检索时会发现没有数据，可以降级处理
-                    pass
-                
+            # 检查是否需要索引
+            check_result = await code_indexer.check_needs_index(project_name, current_commit)
+            
+            logger.info(
+                f"索引检查结果: project={project_name}, "
+                f"needs_index={check_result.needs_index}, reason={check_result.reason}"
+            )
+            
+            if not check_result.needs_index:
+                logger.info(f"项目 {project_name} 索引已是最新，跳过索引")
+                return
+            
+            # 需要索引：执行全量索引
+            logger.info(f"项目 {project_name} 需要索引: {check_result.reason}")
+            
+            # 获取 sandbox 实例并转换路径：容器内路径 -> 宿主机路径
+            sandbox = await self.sandbox_manager.get_sandbox(sandbox_id)
+            container_workspace = sandbox.config.workspace_path
+            host_workspace = sandbox.workspace_path
+            
+            # 将容器内的 repo_path 转换为宿主机路径
+            if repo_path.startswith(container_workspace):
+                relative_path = repo_path[len(container_workspace):].lstrip("/")
+                host_repo_path = os.path.join(host_workspace, relative_path)
             else:
-                logger.info(f"项目 {project_name} 已存在于向量库, 跳过首次索引")
+                host_repo_path = repo_path
+            
+            try:
+                await adispatch_custom_event(
+                    ProcessStage.SANDBOX_BOOTSTRAP.value,
+                    {
+                        "status": NodeName.SANDBOX_BOOTSTRAP.value,
+                        "progress": f"正在对项目 {project_name} 进行向量化索引...",
+                    },
+                )
+                
+                # 索引目录（包含 .gitignore 规则）
+                snippet_count = await code_indexer.index_directory(
+                    directory=host_repo_path,
+                    project_name=project_name,
+                    file_extensions=None,  # 使用默认支持的所有类型
+                    exclude_dirs=None,
+                    use_gitignore=True,
+                )
+                
+                # 更新项目索引状态
+                if current_commit:
+                    await code_indexer.update_project_status(
+                        project_name=project_name,
+                        commit_hash=current_commit,
+                        total_snippets=snippet_count,
+                    )
+                    logger.info(
+                        f"项目 {project_name} 索引完成，"
+                        f"commit={current_commit[:8]}..., snippets={snippet_count}"
+                    )
+                
+                # 发送索引完成事件
+                await adispatch_custom_event(
+                    ProcessStage.THINK_CHAIN.value,
+                    {
+                        "status": NodeName.SANDBOX_BOOTSTRAP.value,
+                        "progress": f"项目索引完成，共 {snippet_count} 个片段",
+                    },
+                )
+            
+            except Exception as e:
+                logger.error(f"项目 {project_name} 索引失败: {e}", exc_info=True)
+                # 索引失败不应阻断主流程，记录错误后继续
+                # 后续 RAG 检索时会发现没有数据，可以降级处理
+                pass
         
         except Exception as e:
             logger.error(f"检查并索引项目失败: {e}", exc_info=True)
             # 失败时不应中断主流程
             pass
+
+    async def _get_current_commit(self, git_service: GitService, repo_path: str) -> str | None:
+        """
+        获取当前仓库的 commit hash
+        
+        Args:
+            git_service: Git 服务实例
+            repo_path: 仓库路径
+        
+        Returns:
+            commit hash，失败则返回 None
+        """
+        try:
+            git_status = await git_service.status(repo_path)
+            return git_status.commit_hash
+        except Exception as e:
+            logger.warning(f"获取 commit hash 失败: {e}")
+            return None

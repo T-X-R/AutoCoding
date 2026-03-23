@@ -3,6 +3,7 @@
 """
 
 import os
+import time
 from pathlib import Path
 
 from app.rag.code_parser import CodeParser
@@ -17,6 +18,7 @@ from app.utils.gitignore_parser import (
     parse_gitignore_content,
     should_ignore_path,
 )
+from app.schemas.project_status import ProjectIndexStatus, IndexCheckResult
 
 
 class CodeIndexer:
@@ -106,7 +108,7 @@ class CodeIndexer:
 
             # 5. Upsert到Milvus（自动去重：删除旧数据，插入新数据）
             logger.info(f"正在更新 {len(snippets)} 个代码片段到Milvus...")
-            ids = self.milvus_service.upsert_snippets(snippets)
+            ids = await self.milvus_service.upsert_snippets(snippets)
 
             logger.info(f"成功索引文件 {file_path}, 更新 {len(ids)} 条记录")
             return len(ids)
@@ -242,13 +244,13 @@ class CodeIndexer:
 
             # 3. 向量搜索（优先使用摘要向量）
             if use_summary:
-                results = self.milvus_service.search_by_summary(
+                results = await self.milvus_service.search_by_summary(
                     query_vector=query_vector,
                     top_k=top_k,
                     filter_expr=filter_expr,
                 )
             else:
-                results = self.milvus_service.search_similar_code(
+                results = await self.milvus_service.search_similar_code(
                     query_vector=query_vector,
                     top_k=top_k,
                     filter_expr=filter_expr,
@@ -303,37 +305,6 @@ class CodeIndexer:
         
         return patterns
     
-    async def check_project_exists(self, project_name: str) -> bool:
-        """
-        检查项目是否已在向量库中
-
-        Args:
-            project_name: 项目名称
-
-        Returns:
-            是否存在
-        """
-        try:
-            if not self.milvus_service.client:
-                self.milvus_service.connect()
-
-            # 查询项目是否存在
-            filter_expr = f'project_name == "{project_name}"'
-            results = self.milvus_service.client.query(
-                collection_name=self.milvus_service.collection_name,
-                filter=filter_expr,
-                output_fields=["id"],
-                limit=1,
-            )
-
-            exists = len(results) > 0
-            logger.info(f"项目 {project_name} {'已存在' if exists else '不存在'}于向量库")
-            return exists
-
-        except Exception as e:
-            logger.error(f"检查项目是否存在失败: {e}")
-            return False
-
     async def _generate_summaries_for_snippets(self, snippets: list) -> None:
         """
         为代码片段批量生成 LLM 摘要
@@ -438,10 +409,124 @@ class CodeIndexer:
             logger.info("正在初始化Milvus数据库...")
             self.milvus_service.connect()
             self.milvus_service.create_collection(drop_existing=drop_existing)
+            self.milvus_service.create_project_status_collection(drop_existing=drop_existing)
             logger.info("数据库初始化完成")
         except Exception as e:
             logger.error(f"初始化数据库失败: {e}")
             raise
+
+    # ==================== 项目索引状态管理 ====================
+
+    async def get_project_status(self, project_name: str) -> ProjectIndexStatus | None:
+        """
+        获取项目索引状态
+
+        Args:
+            project_name: 项目名称
+
+        Returns:
+            项目索引状态，不存在则返回 None
+        """
+        return await self.milvus_service.get_project_status(project_name)
+
+    async def update_project_status(
+        self,
+        project_name: str,
+        commit_hash: str,
+        total_snippets: int,
+    ) -> bool:
+        """
+        更新项目索引状态
+
+        Args:
+            project_name: 项目名称
+            commit_hash: 当前 commit hash
+            total_snippets: 索引的代码片段数量
+
+        Returns:
+            是否成功
+        """
+        status = ProjectIndexStatus(
+            project_name=project_name,
+            last_indexed_commit=commit_hash,
+            last_indexed_at=int(time.time()),
+            total_snippets=total_snippets,
+            index_version=1,
+        )
+        return await self.milvus_service.upsert_project_status(status)
+
+    async def check_needs_index(
+        self,
+        project_name: str,
+        current_commit: str | None = None,
+    ) -> IndexCheckResult:
+        """
+        检查项目是否需要索引
+
+        Args:
+            project_name: 项目名称
+            current_commit: 当前仓库的 commit hash
+
+        Returns:
+            IndexCheckResult: 检查结果
+        """
+        status = await self.get_project_status(project_name)
+
+        # 情况 1：项目从未索引
+        if status is None:
+            return IndexCheckResult(
+                project_name=project_name,
+                needs_index=True,
+                reason="项目从未索引，需要全量索引",
+                current_commit=current_commit,
+                last_indexed_commit=None,
+                last_indexed_at=None,
+            )
+
+        # 情况 2：没有提供当前 commit，无法判断
+        if current_commit is None:
+            return IndexCheckResult(
+                project_name=project_name,
+                needs_index=False,
+                reason="未提供当前 commit hash，无法判断是否需要更新",
+                current_commit=None,
+                last_indexed_commit=status.last_indexed_commit,
+                last_indexed_at=status.last_indexed_at,
+            )
+
+        # 情况 3：commit hash 一致，不需要更新
+        if status.last_indexed_commit == current_commit:
+            return IndexCheckResult(
+                project_name=project_name,
+                needs_index=False,
+                reason=f"索引已是最新 (commit: {current_commit[:8]}...)",
+                current_commit=current_commit,
+                last_indexed_commit=status.last_indexed_commit,
+                last_indexed_at=status.last_indexed_at,
+            )
+
+        # 情况 4：commit hash 不一致，需要更新
+        return IndexCheckResult(
+            project_name=project_name,
+            needs_index=True,
+            reason=f"代码已更新: {status.last_indexed_commit[:8]}... -> {current_commit[:8]}...",
+            current_commit=current_commit,
+            last_indexed_commit=status.last_indexed_commit,
+            last_indexed_at=status.last_indexed_at,
+        )
+
+    async def check_project_exists(self, project_name: str) -> bool:
+        """
+        检查项目是否已在向量库中
+
+        Args:
+            project_name: 项目名称
+
+        Returns:
+            是否存在
+        """
+        status = await self.get_project_status(project_name)
+        return status is not None
 
 
 # 全局单例

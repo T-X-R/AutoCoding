@@ -298,6 +298,9 @@ class VerificationNode:
             logger.error(f"Ruff 执行失败: {e}", exc_info=True)
             return f"Error: {str(e)}", []
 
+    # Python 代码文件后缀
+    PYTHON_FILE_EXTENSIONS = ('.py', '.pyi')
+
     def _parse_mypy_output(self, output: str) -> list[VerificationIssue]:
         """
         解析 mypy 输出
@@ -319,6 +322,12 @@ class VerificationNode:
                 message = match.group(4).strip()
                 error_code = match.group(5).strip()
                 
+                # 降级处理：非代码文件的特定错误降级为 warning
+                if severity == "error":
+                    severity = self._maybe_downgrade_mypy_error(
+                        file_path, error_code, message
+                    )
+                
                 if severity in ["error", "warning"]:
                     issues.append(VerificationIssue(
                         file_path=file_path,
@@ -331,6 +340,31 @@ class VerificationNode:
                     ))
         
         return issues
+
+    def _maybe_downgrade_mypy_error(
+        self,
+        file_path: str,
+        error_code: str, 
+        message: str
+    ) -> Literal["error", "warning"]:
+        """
+        判断是否需要将 mypy error 降级为 warning
+        
+        降级规则：
+        - 仅对非代码文件（如 .md, .yaml, .json 等）的 "invalid character" 错误降级
+        - 代码文件（.py, .pyi）的错误保持为 error
+        """
+        # 判断是否为代码文件
+        is_code_file = file_path.endswith(self.PYTHON_FILE_EXTENSIONS)
+        
+        # 非代码文件 + "invalid character" 错误：降级为 warning
+        if not is_code_file and error_code == "syntax" and "invalid character" in message.lower():
+            logger.info(
+                f"非代码文件 {file_path} 的 syntax 错误降级为 warning: {message}"
+            )
+            return "warning"
+        
+        return "error"
 
     def _parse_ruff_output(self, output: str) -> list[VerificationIssue]:
         """
